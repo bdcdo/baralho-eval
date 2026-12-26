@@ -116,6 +116,13 @@ class AgentPlayer(Player):
         self.workdir = tempfile.mkdtemp(prefix="baralho-seat-")
         self.turns = 0
         self.stream: Stream | None = None
+        self.totals: dict[str, int] = {}
+
+    def since_last(self, total: dict[str, int]) -> dict[str, int]:
+        """Para CLIs que informam o uso acumulado da sessão."""
+        delta = {k: v - self.totals.get(k, 0) for k, v in total.items()}
+        self.totals = total
+        return delta
 
     def close(self) -> None:
         if self.stream:
@@ -202,8 +209,9 @@ class AntigravityPlayer(AgentPlayer):
                 if result.get("status") != "SUCCESS":
                     raise PlayerError(f"agy: {str(result)[:400]} {self.stream.stderr()}")
                 u = result.get("usage") or {}
-                usage = {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
-                         "cache_read": u.get("cache_read_tokens", 0)}
+                usage = self.since_last({"input": u.get("input_tokens", 0),
+                                         "output": u.get("output_tokens", 0),
+                                         "cache_read": u.get("cache_read_tokens", 0)})
                 data = result.get("structured_output") or parse_json(str(result.get("response")))
                 return decision_from(data, usage, tools)
         raise PlayerError("agy: sem evento result")
@@ -230,7 +238,6 @@ class CodexPlayer(AgentPlayer):
         super().__init__(model, effort, sandbox)
         self.thread_id: str | None = None
         self.home: Path | None = None
-        self.totals: dict[str, int] = {}
 
     def setup(self) -> None:
         source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -294,11 +301,9 @@ class CodexPlayer(AgentPlayer):
                     tools.append(str(item.get("tool") or item.get("type")))
             elif kind == "turn.completed":
                 u = event.get("usage") or {}
-                # O uso do `exec resume` é acumulado da thread; guarda a diferença.
-                now = {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
-                       "cache_read": u.get("cached_input_tokens", 0)}
-                usage = {k: v - self.totals.get(k, 0) for k, v in now.items()}
-                self.totals = now
+                usage = self.since_last({"input": u.get("input_tokens", 0),
+                                         "output": u.get("output_tokens", 0),
+                                         "cache_read": u.get("cached_input_tokens", 0)})
             elif kind in ("turn.failed", "error"):
                 errors.append(json.dumps(event, ensure_ascii=False))
         if done.returncode != 0 or not answer:

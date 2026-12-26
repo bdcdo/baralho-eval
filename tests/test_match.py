@@ -84,3 +84,10 @@ def test_chat_log_drops_cards_already_played(tmp_path):
     play(Truco(1, 4), [Chatty() for _ in range(4)], tmp_path / "m", chat=True, meta={})
     rows = [json.loads(line) for line in tournament.chat_log(tmp_path).splitlines()]
     assert rows and all(len(r["hand"]) <= 3 and r["note"] == "segredo" for r in rows)
+
+
+def test_cumulative_usage_becomes_per_turn():
+    player = make_player("agy:x", "0", Sandbox([], enabled=False))
+    assert player.since_last({"output": 305}) == {"output": 305}
+    assert player.since_last({"output": 640}) == {"output": 335}
+    player.close()
