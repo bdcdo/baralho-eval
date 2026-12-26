@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baralho eval</title>
+<style>
+  :root { --felt:#1f5c43; --ink:#f3efe4; --bg:#14241d; --panel:#1b3128; --accent:#f0c35a; }
+  * { box-sizing:border-box }
+  body { margin:0; font:15px/1.45 Charter, Georgia, serif; background:var(--bg); color:var(--ink) }
+  header { display:flex; flex-wrap:wrap; gap:8px; padding:10px 16px; align-items:center; background:var(--panel) }
+  select, button, input { font:inherit; padding:4px 8px }
+  #match { max-width:100% }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:16px; padding:16px }
+  @media (max-width:850px) { main { grid-template-columns:minmax(0,1fr) } }
+  #table { background:var(--felt); border-radius:24px; padding:16px; display:grid; gap:12px;
+    grid-template-areas:". s2 ." "s1 mid s3" ". s0 ."; grid-template-columns:1fr 1fr 1fr; align-content:center }
+  .seat { text-align:center; min-width:0; overflow-wrap:anywhere }
+  .seat.turn b { color:var(--accent) }
+  #mid { grid-area:mid; text-align:center; align-self:center }
+  .card { display:inline-block; min-width:2.3em; padding:6px 4px; margin:2px; border-radius:5px;
+    background:#fbf8ef; color:#181818; text-align:center; font-size:18px }
+  .card.red { color:#b01c1c }
+  .card.back { background:#8a2f2f; color:#8a2f2f }
+  #log { height:75vh; overflow:auto; background:var(--panel); border-radius:12px; padding:8px 12px }
+  #log p { margin:4px 0; overflow-wrap:anywhere }
+  .chat { color:var(--accent) }
+  .note { opacity:.65; font-style:italic }
+  #step { flex:1; min-width:120px }
+</style>
+<header>
+  <select id="match" aria-label="Partida"></select>
+  <select id="view" aria-label="Ponto de vista"></select>
+  <button id="play">▶</button>
+  <input id="step" type="range" min="0" value="0" aria-label="Posição">
+  <label><input id="live" type="checkbox" checked> ao vivo</label>
+</header>
+<main><section id="table"></section><section id="log"></section></main>
+<script>
+const $ = id => document.getElementById(id);
+const SUIT = {O:"♦", E:"♠", C:"♥", P:"♣"};
+let all = [], list = [], timer = null, loaded = "";
+
+// Todo texto vindo dos modelos entra por textContent.
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+const card = code => code
+  ? el("span", "card" + ("OC".includes(code[1]) ? " red" : ""), code[0] + SUIT[code[1]])
+  : el("span", "card back", "??");
+
+async function getJSON(url) { const r = await fetch(url); return r.ok ? r.json() : []; }
+
+async function refreshList() {
+  list = await getJSON("/api/matches");
+  const current = $("match").value;
+  $("match").replaceChildren(...list.map(m => {
+    const r = m.result, p = m.meta.players;
+    const o = el("option", "", `${m.path} · ${p[0]} x ${p[1]} · ${r ? r.scores.join("x") : "jogando"}`);
+    o.value = m.path; return o;
+  }));
+  if (list.some(m => m.path === current)) $("match").value = current;
+}
+
+async function load() {
+  const path = $("match").value;
+  if (!path) return;
+  const events = await getJSON("/api/events?path=" + encodeURIComponent(path));
+  if (path !== loaded) {
+    loaded = path;
+    const seats = list.find(m => m.path === path).meta.seats;
+    const options = [["all", "Ver tudo"], ["public", "Só o público"]];
+    for (let s = 0; s < seats; s++) options.push([String(s), `Visão do assento ${s}`]);
+    $("view").replaceChildren(...options.map(([v, t]) => { const o = el("option", "", t); o.value = v; return o; }));
+    all = [];
+  }
+  const atEnd = +$("step").value >= all.length;
+  all = events;
+  $("step").max = all.length;
+  if ($("live").checked && atEnd) $("step").value = all.length;
+  render();
+}
+
+function sees(e) {
+  const v = $("view").value;
+  return v === "all" || e.to === null || (v !== "public" && e.to.includes(+v));
+}
+
+function render() {
+  const meta = list.find(m => m.path === loaded)?.meta;
+  if (!meta) return;
+  const n = meta.seats, view = $("view").value;
+  let s = {hands:{}, table:{}, scores:[0,0], stake:1, vira:null, turn:null, say:{}, clear:false};
+  const lines = [];
+  for (const e of all.slice(0, +$("step").value)) {
+    const d = e.data;
+    if (s.clear && ["play", "hand_start"].includes(e.kind)) { s.table = {}; s.clear = false; }
+    if (e.kind === "hand_start") { s = {...s, hands:{}, table:{}, say:{}, scores:d.scores, vira:d.vira, stake:1, turn:d.first}; }
+    if (e.kind === "deal") s.hands[d.seat] = [...d.cards];
+    if (e.kind === "turn") s.turn = d.seat;
+    if (e.kind === "play") {
+      s.table[d.seat] = d.card;
+      const hand = s.hands[d.seat] || [];
+      if (d.card && hand.includes(d.card)) hand.splice(hand.indexOf(d.card), 1);
+      else if (!d.card) s.pendingHidden = d.seat;
+    }
+    if (e.kind === "own_hidden") {
+      const hand = s.hands[d.seat] || [];
+      hand.splice(hand.indexOf(d.card), 1);
+      s.pendingHidden = null;
+    }
+    if (e.kind === "trick_end") s.clear = true;
+    if (e.kind === "accept") s.stake = d.stake;
+    if (e.kind === "hand_end") s.scores = d.scores;
+    if (e.kind === "chat") s.say[d.seat] = d.say;
+    if (!sees(e)) continue;
+    if (e.kind === "turn") {
+      if (d.note) lines.push(el("p", "note", `assento ${d.seat}: ${d.note}`));
+      if (d.tools.length) lines.push(el("p", "chat", `⚠ assento ${d.seat} usou ferramenta: ${d.tools.join(", ")}`));
+    } else if (e.text && e.kind !== "deal") lines.push(el("p", e.kind === "chat" ? "chat" : "", e.text));
+  }
+  const seats = [];
+  for (let i = 0; i < n; i++) {
+    const node = el("div", "seat" + (s.turn === i ? " turn" : ""));
+    node.style.gridArea = n === 2 ? ["s0", "s2"][i] : "s" + i;
+    node.append(el("b", "", `Assento ${i} · time ${"AB"[i % 2]}`), el("div", "note", meta.players[i]));
+    const hand = s.hands[i] || [];
+    const show = view === "all" || view === String(i);
+    const cards = el("div");
+    cards.append(...hand.map(c => card(show ? c : null)));
+    node.append(cards);
+    if (s.say[i]) node.append(el("div", "chat", "“" + s.say[i] + "”"));
+    if (i in s.table) { const t = el("div"); t.append("na mesa ", card(s.table[i])); node.append(t); }
+    seats.push(node);
+  }
+  const mid = el("div"); mid.id = "mid";
+  mid.append(el("div", "", `A ${s.scores[0]} × ${s.scores[1]} B`), el("div", "", `vale ${s.stake}`));
+  if (s.vira) { const v = el("div"); v.append("vira ", card(s.vira)); mid.append(v); }
+  $("table").replaceChildren(...seats, mid);
+  $("log").replaceChildren(...lines);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+$("match").onchange = async () => { await load(); $("step").value = all.length; render(); };
+$("view").onchange = render;
+$("step").oninput = () => { $("live").checked = false; render(); };
+$("play").onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $("play").textContent = "▶"; return; }
+  $("live").checked = false;
+  if (+$("step").value >= all.length) $("step").value = 0;
+  $("play").textContent = "⏸";
+  timer = setInterval(() => {
+    $("step").value = +$("step").value + 1; render();
+    if (+$("step").value >= all.length) $("play").click();
+  }, 400);
+};
+(async function tick() {
+  if ($("live").checked || !loaded) { await refreshList(); await load(); }
+  setTimeout(tick, 1500);
+})();
+</script>
+</html>
